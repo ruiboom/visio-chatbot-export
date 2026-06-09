@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Editor / tooling
+.claude/
+.idea/
+.vscode/
+
+# Local sample diagrams and generated exports (not published)
+samples/
+*.vsdx
+chimney*/
+chimney_sweep_support_test_cases.md
+*_export/
+out/
