@@ -61,8 +61,12 @@ ASSOC_MAX_DIST = 2.5     # inches: max distance to attach floating tags/notes
 TAG_BUTTON_DIST = 0.75   # inches: a tag this close to a button marks that button
                          # (routed connectors bend, so chord distance to an edge
                          # can beat the right button; the button wins up close)
+BRAND_ANCHOR_DIST = 3.0  # inches: max distance from a brand-variation note to the
+                         # copy node it annotates (and expands into a brand split)
+EXPAND_BRANDS = True     # expand "Brand variations" notes into real brand branches
 DEFAULT_W, DEFAULT_H = 0.5, 0.3   # bbox for shapes that carry no Width/Height
-SNAP_EXCLUDE = {'tag', 'marker', 'note', 'unlabeled'}   # never snap onto these
+SNAP_EXCLUDE = {'tag', 'marker', 'note', 'brand_note', 'unlabeled'}  # never snap onto these
+ANCHOR_TYPES = {'message', 'decision', 'switch', 'deeplink'}  # what a brand note can expand
 
 TAG_RE = re.compile(r'^\s*\{\{\s*event\s*:', re.I)
 TAG_OK_RE = re.compile(
@@ -70,9 +74,14 @@ TAG_OK_RE = re.compile(
     re.I | re.S)
 TERMINAL_RE = re.compile(r'^(res(olution)?|handoff|end)\s*\d*$', re.I)
 IDENT_RE = re.compile(r'^[$_][\w$]*$|^(?=\w*[a-z][A-Z])[A-Za-z][\w$]*$')
+# "Brand variations" / "Brand differences" header on a floating annotation
+BRAND_HDR_RE = re.compile(r'^\s*brand\s+(variation|difference)s?\b', re.I)
+# a line that says the anchor's own copy IS a particular brand's version
+PRIMARY_RE = re.compile(r'^\s*this\s+content\s+is\s+(.+?)\.?\s*$', re.I)
 
-TYPE_ORDER = ['intent', 'message', 'decision', 'switch', 'button', 'deeplink',
-              'terminal', 'tag', 'marker', 'note', 'unlabeled']
+TYPE_ORDER = ['intent', 'message', 'decision', 'switch', 'brand_split',
+              'brand_variant', 'brand_merge', 'button', 'deeplink', 'terminal',
+              'tag', 'marker', 'note', 'brand_note', 'unlabeled']
 
 
 # ------------------------------------------------------------------- helpers
@@ -190,8 +199,8 @@ def classify_text(text):
         return 'deeplink'
     if fu.startswith('OPT FU'):
         return 'marker'
-    if first.lower().startswith('brand differences'):
-        return 'note'
+    if BRAND_HDR_RE.match(t):
+        return 'brand_note'   # "Brand variations/differences" — a brand split shorthand
     if '\n' not in t:
         if first.startswith('#'):
             return 'intent'
@@ -219,9 +228,52 @@ def parse_tag(text):
     return {'event': None, 'value': None, 'malformed': True}
 
 
+def parse_brand_variations(text):
+    """Parse a 'Brand variations/differences' note into ordered (brand, copy) pairs.
+
+    Handles both seen formats:
+      Paints 4 U: https://...            (colon separator, copy may wrap to next line)
+      World's Best Logs- Our service...  (hyphen separator)
+      This content is Loggerheads        (the anchor's OWN copy is this brand's version
+                                          -> emitted as (brand, None), 'None' = use anchor)
+    Returns (pairs, has_primary) where has_primary means at least one (brand, None).
+    """
+    lines = (text or '').split('\n')
+    start = 0
+    for i, ln in enumerate(lines):
+        if BRAND_HDR_RE.match(ln):
+            start = i + 1
+            break
+    body = '\n'.join(lines[start:])
+    pairs, has_primary = [], False
+    for ent in re.split(r'\n\s*\n', body):
+        ent = ent.replace('\xa0', ' ').strip()
+        if not ent:
+            continue
+        m = PRIMARY_RE.match(ent)
+        if m:
+            pairs.append((re.sub(r'\s+', ' ', m.group(1).strip()), None))
+            has_primary = True
+            continue
+        # the separator is the first ':' or '-' that is followed by whitespace or
+        # end — a URL's '://' is followed by '/', so it never false-matches
+        sm = re.search(r'[:\-](?=\s|$)', ent)
+        if not sm:
+            continue
+        brand = re.sub(r'\s+', ' ', ent[:sm.start()].strip())
+        copy = ' '.join(s.strip() for s in ent[sm.end():].strip().split('\n') if s.strip())
+        if brand and copy:
+            pairs.append((brand, copy))
+    return pairs, has_primary
+
+
 def node_disp(n):
     if n['type'] == 'button':
         return '[' + (n.get('label') or '') + ']'
+    if n['type'] == 'brand_split' and not (n['text'] or '').strip():
+        return 'Brand split'
+    if n['type'] == 'brand_merge':
+        return '↳ brand branches rejoin'
     return short(n['text'], 60) or f"({n.get('master') or n.get('name') or 'no text'})"
 
 
@@ -263,6 +315,93 @@ def snap_endpoint(pt, nodes, avoid):
         flags.append('ambiguous')
     return {'node': nid, 'method': 'snapped', 'dist': round(d, 3),
             'flags': flags, 'candidates': top}
+
+
+def expand_brand_variations(nodes, edges, out_e, in_e, issue):
+    """Turn floating 'Brand variations' notes into explicit brand branches.
+
+    A brand-variation note is shorthand: the nearest copy node has per-brand
+    versions. We expand it into a brand split — the anchor branches once per
+    brand to a brand-specific copy node, and those rejoin before continuing:
+
+        ... -> [anchor] --brandA--> (copyA) --+
+                         --brandB--> (copyB) --+--> (rejoin) -> <anchor's successors>
+                         --brandC--> (copyC) --+
+
+    When the note says "This content is X", the anchor's own copy IS brand X's
+    version, so the anchor is blanked into a bare split and its text becomes
+    that brand's variant. Otherwise the anchor keeps its copy as a shared
+    lead-in shown before the split. Returns the number of notes expanded.
+    """
+    def add_edge(eid, src, dst, label):
+        e = {'id': eid, 'from': src, 'to': dst, 'label': label, 'tags': [],
+             'repaired': False, 'begin': (None, None), 'end': (None, None)}
+        edges.append(e)
+        out_e[src].append(e)
+        in_e[dst].append(e)
+        return e
+
+    expanded = 0
+    used_anchors = set()
+    brand_notes = [nid for nid, n in nodes.items() if n['type'] == 'brand_note']
+    for bid in sorted(brand_notes, key=int_id):
+        b = nodes[bid]
+        pairs, has_primary = parse_brand_variations(b['text'])
+        if len(pairs) < 2 or b['x'] is None:
+            continue   # not enough to branch on — leave as a plain note
+        anchor = min(
+            ((rect_dist(b['x'], b['y'], nodes[a]), a) for a in nodes
+             if nodes[a]['type'] in ANCHOR_TYPES and a not in used_anchors
+             and nodes[a]['x'] is not None),
+            default=(math.inf, None))
+        dist, aid = anchor
+        if aid is None or dist > BRAND_ANCHOR_DIST:
+            continue   # nothing close enough; the floating pass will note it
+        a = nodes[aid]
+        used_anchors.add(aid)
+        succ = list(out_e.get(aid, []))         # the anchor's onward edges
+        anchor_copy = a['text']
+        if has_primary:                          # anchor's own copy is one brand's
+            a['text'] = ''
+        a['type'] = 'brand_split'
+        a['brand_source'] = bid
+
+        # one variant copy node per brand, branching off the split
+        ax, ay = a['x'], a['y']
+        variants = []
+        for i, (brand, copy) in enumerate(pairs):
+            vid = f'bv{bid}_{i}'
+            nodes[vid] = {
+                'id': vid, 'name': None, 'master': None, 'type': 'brand_variant',
+                'text': anchor_copy if copy is None else copy, 'brand': brand,
+                'x': ax + (i - (len(pairs) - 1) / 2) * 0.7, 'y': ay - 1.0,
+                'w': a['w'], 'h': a['h'], 'begin': (None, None), 'end': (None, None),
+                'tags': [], 'attached': [], 'assoc': None}
+            add_edge(f'be{bid}_{i}', aid, vid, brand)
+            variants.append(vid)
+
+        # rejoin the brands, then continue to wherever the anchor went
+        if succ:
+            mid = f'bm{bid}'
+            nodes[mid] = {
+                'id': mid, 'name': None, 'master': None, 'type': 'brand_merge',
+                'text': '', 'x': ax, 'y': ay - 2.0, 'w': a['w'], 'h': a['h'],
+                'begin': (None, None), 'end': (None, None),
+                'tags': [], 'attached': [], 'assoc': None}
+            for i, vid in enumerate(variants):
+                add_edge(f'bj{bid}_{i}', vid, mid, None)
+            for j, e in enumerate(succ):           # re-root anchor's out-edges at merge
+                out_e[aid].remove(e)
+                e['from'] = mid
+                out_e[mid].append(e)
+        b['assoc'] = {'kind': 'brand_expand', 'anchor': aid,
+                      'variants': variants, 'brands': [p[0] for p in pairs]}
+        issue('info', 'BRAND_EXPANDED',
+              f"#{bid} brand note expanded into a {len(pairs)}-way brand split at "
+              f"anchor #{aid} ({', '.join(p[0] for p in pairs)})"
+              + ('' if succ else ' — anchor had no successor, branches do not rejoin'))
+        expanded += 1
+    return expanded
 
 
 def build_page(name, root, masters):
@@ -406,9 +545,13 @@ def build_page(name, root, masters):
                   f"{len(es)} connectors run #{a}→#{b} ({ids}) — an unlabelled "
                   f"one may be a stray stub")
 
+    # ---- expand 'Brand variations' notes into explicit brand branches
+    if EXPAND_BRANDS:
+        expand_brand_variations(nodes, edges, out_e, in_e, issue)
+
     # ---- attach floating shapes (tags to edges/nodes, notes/markers to nodes)
-    for nid, n in sorted(nodes.items(), key=lambda kv: int_id(kv[0])):
-        if out_e.get(nid) or in_e.get(nid) or n['x'] is None:
+    for nid, n in sorted(list(nodes.items()), key=lambda kv: int_id(kv[0])):
+        if out_e.get(nid) or in_e.get(nid) or n['x'] is None or n.get('assoc'):
             continue
         host = min(((rect_dist(n['x'], n['y'], m), mid) for mid, m in nodes.items()
                     if mid != nid and m['type'] not in SNAP_EXCLUDE),
@@ -417,7 +560,7 @@ def build_page(name, root, masters):
         btn = (math.inf, None)
         if n['type'] == 'tag':
             for e in edges:
-                if not (e['from'] and e['to']):
+                if not (e['from'] and e['to']) or e['id'] not in conns:
                     continue
                 c = conns[e['id']]
                 d = seg_dist((n['x'], n['y']), c['begin'], c['end'])
@@ -438,7 +581,7 @@ def build_page(name, root, masters):
             e['tags'].append(info)
             n['assoc'] = {'kind': 'edge', 'edge': e['id'],
                           'from': e['from'], 'to': e['to'], 'dist': round(d, 2)}
-        elif n['type'] in ('tag', 'marker', 'note') and host[1] is not None \
+        elif n['type'] in ('tag', 'marker', 'note', 'brand_note') and host[1] is not None \
                 and host[0] <= ASSOC_MAX_DIST:
             d, hid = host
             if n['type'] == 'tag':
@@ -450,7 +593,7 @@ def build_page(name, root, masters):
                 nodes[hid]['attached'].append(
                     {'id': nid, 'kind': n['type'], 'text': n['text'], 'dist': round(d, 2)})
             n['assoc'] = {'kind': 'node', 'node': hid, 'dist': round(d, 2)}
-        elif n['type'] in ('tag', 'marker', 'note'):
+        elif n['type'] in ('tag', 'marker', 'note', 'brand_note'):
             issue('warning', 'FLOATING',
                   f"#{nid} {n['type']} could not be attached to anything within "
                   f"{ASSOC_MAX_DIST}in: {short(n['text'], 70)}")
@@ -467,7 +610,8 @@ def build_page(name, root, masters):
     if not entries:
         entries = sorted((nid for nid, n in nodes.items()
                           if out_e.get(nid) and not in_e.get(nid)
-                          and n['type'] not in ('tag', 'marker', 'note')), key=int_id)
+                          and n['type'] not in ('tag', 'marker', 'note', 'brand_note')),
+                         key=int_id)
     terminals = sorted((nid for nid, n in nodes.items() if n['type'] == 'terminal'),
                        key=int_id)
 
@@ -483,7 +627,8 @@ def build_page(name, root, masters):
     for nid, n in sorted(nodes.items(), key=lambda kv: int_id(kv[0])):
         connected = bool(out_e.get(nid) or in_e.get(nid))
         if connected and not out_e.get(nid) and n['type'] not in (
-                'terminal', 'tag', 'marker', 'note'):
+                'terminal', 'tag', 'marker', 'note', 'brand_note',
+                'brand_variant', 'brand_merge'):
             issue('warning', 'DEAD_END',
                   f"#{nid} {n['type']} ({short(node_disp(n), 50)}) has incoming "
                   f"connections but no outgoing edge and is not a terminal — "
@@ -589,6 +734,8 @@ def render_md(page, source_name):
             L.append(f"{ind}- {pfx}**#{nid} intent** `{text}`{ntags}")
         elif t == 'terminal':
             L.append(f"{ind}- {pfx}**#{nid} terminal** {short(text, 40)}{ntags}")
+        elif t in ('brand_split', 'brand_merge') and not text.strip():
+            L.append(f"{ind}- {pfx}**#{nid} {t}** — {node_disp(n)}{ntags}")
         elif text and '\n' not in text and len(text) <= 110:
             L.append(f"{ind}- {pfx}**#{nid} {t}** — “{text}”{ntags}")
         else:
@@ -639,6 +786,9 @@ def render_md(page, source_name):
                 where = f"attached to edge #{a['from']}→#{a['to']} ({a['dist']}in)"
             elif a['kind'] == 'node':
                 where = f"attached to #{a['node']} ({a['dist']}in)"
+            elif a['kind'] == 'brand_expand':
+                where = (f"**expanded** into a {len(a['brands'])}-way brand split at "
+                         f"anchor #{a['anchor']} ({', '.join(a['brands'])})")
             else:
                 where = (f"**orphan copy** — nearest shape #{a['nearest']} "
                          f"({a['dist']}in), not attached")
@@ -683,13 +833,17 @@ def render_md(page, source_name):
 MM_SHAPE = {'intent': ('(["', '"])'), 'message': ('["', '"]'),
             'decision': ('{"', '"}'), 'switch': ('{{"', '"}}'),
             'deeplink': ('[["', '"]]'), 'terminal': ('(("', '"))'),
-            'button': ('[/"', '"/]')}
+            'button': ('[/"', '"/]'), 'brand_split': ('{{"', '"}}'),
+            'brand_variant': ('["', '"]'), 'brand_merge': ('(("', '"))')}
 MM_CLASS = {'intent': 'fill:#4361ee,color:#fff,stroke:#1d2d50',
             'decision': 'fill:#f9c74f,stroke:#7f6000',
             'switch': 'fill:#f8961e,stroke:#7f4f00',
             'button': 'fill:#90be6d,stroke:#3a5a26',
             'deeplink': 'fill:#bde0fe,stroke:#1d3557',
-            'terminal': 'fill:#577590,color:#fff,stroke:#22333b'}
+            'terminal': 'fill:#577590,color:#fff,stroke:#22333b',
+            'brand_split': 'fill:#e8a0bf,stroke:#7a2e4a',
+            'brand_variant': 'fill:#fbe0ec,stroke:#a64d79',
+            'brand_merge': 'fill:#d9d9d9,stroke:#666,color:#333'}
 
 
 def mm_esc(s, n=60):
@@ -707,8 +861,12 @@ def render_mermaid(page):
     for nid in used:
         n = nodes[nid]
         o, c = MM_SHAPE.get(n['type'], ('["', '"]'))
-        disp = ('BUTTON: ' + (n.get('label') or '')) if n['type'] == 'button' \
-            else (n['text'] or n.get('master') or n.get('name') or nid)
+        if n['type'] == 'button':
+            disp = 'BUTTON: ' + (n.get('label') or '')
+        elif n['type'] in ('brand_split', 'brand_merge'):
+            disp = n['text'] or node_disp(n)         # blanked split/merge -> label
+        else:
+            disp = n['text'] or n.get('master') or n.get('name') or nid
         L.append(f"  n{nid}{o}{mm_esc(disp)}{c}")
     L.append('')
     for e in edges:
@@ -755,7 +913,7 @@ def page_to_json(page):
 
 # ---------------------------------------------------------------------- main
 def main(argv=None):
-    global SNAP_MAX_DIST, AMBIG_RATIO, ASSOC_MAX_DIST
+    global SNAP_MAX_DIST, AMBIG_RATIO, ASSOC_MAX_DIST, EXPAND_BRANDS, BRAND_ANCHOR_DIST
     ap = argparse.ArgumentParser(
         description='Export the logic and copy of a (sloppy) Visio .vsdx flow '
                     'diagram as JSON, Markdown and Mermaid.')
@@ -769,9 +927,17 @@ def main(argv=None):
                          'snap (default %(default)s)')
     ap.add_argument('--assoc-dist', type=float, default=ASSOC_MAX_DIST,
                     help='max inches to attach floating tags/notes (default %(default)s)')
+    ap.add_argument('--no-brand-expand', action='store_true',
+                    help="don't expand 'Brand variations' notes into brand branches; "
+                         "attach them as plain annotations instead")
+    ap.add_argument('--brand-dist', type=float, default=BRAND_ANCHOR_DIST,
+                    help='max inches from a brand-variation note to its anchor copy '
+                         'node (default %(default)s)')
     args = ap.parse_args(argv)
     SNAP_MAX_DIST, AMBIG_RATIO, ASSOC_MAX_DIST = \
         args.snap_dist, args.ambig_ratio, args.assoc_dist
+    EXPAND_BRANDS = not args.no_brand_expand
+    BRAND_ANCHOR_DIST = args.brand_dist
 
     src = Path(args.vsdx)
     outdir = Path(args.outdir) if args.outdir else Path(f'{src.stem}_export')

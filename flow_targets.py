@@ -129,17 +129,20 @@ def build_semantic(page):
             return 'handoff' if TERMINAL_HANDOFF_RE.search(n['text'] or '') else 'end'
         if is_router:             # a fan-out button: a system branch after a click
             return 'router'
+        if t == 'brand_split':    # a system brand router (one branch per brand)
+            return 'switch'
         if has_options:           # presenting buttons => a user-facing prompt,
             return 'prompt'       # even if the parser typed it a decision
         if t in ('switch', 'deeplink', 'decision'):
             return t
-        return 'message'
+        return 'message'          # incl. brand_variant / brand_merge
 
     states = []
     by_id = {}
     for nid in sorted(nodes, key=int_id):
         n = nodes[nid]
-        if n['type'] in ('tag', 'marker', 'note', 'unlabeled') or nid in collapse_buttons:
+        if n['type'] in ('tag', 'marker', 'note', 'brand_note', 'unlabeled') \
+                or nid in collapse_buttons:
             continue
         transitions = list(injected.get(nid, []))
         for e in out_e.get(nid, []):

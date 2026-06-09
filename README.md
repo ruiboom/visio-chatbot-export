@@ -84,6 +84,35 @@ Floating shapes are attached to what they annotate: a `{{event}}` tag within
 edge distance can mislead); otherwise tags attach to the nearest edge or node,
 and notes/markers to the nearest node, each with the distance recorded.
 
+## Brand-variation expansion
+
+A floating **"Brand variations" / "Brand differences"** note is a common
+shorthand: it means the nearest copy node has a different version per brand.
+The tool expands it into an explicit brand branch — the anchor node splits once
+per brand to a brand-specific copy node, and those rejoin before the flow
+continues:
+
+```
+... ─▶ [anchor] ──brandA──▶ (copy A) ─┐
+                ──brandB──▶ (copy B) ─┼─▶ (rejoin) ─▶ <anchor's successors>
+                ──brandC──▶ (copy C) ─┘
+```
+
+Two note formats are handled: `Brand: copy` / `Brand- copy` (the separator is
+the first `:` or `-` followed by whitespace, so URLs containing `://` don't
+fool it), and `This content is X`, which means the anchor's own copy *is* brand
+X's version — in that case the anchor becomes a bare split and its text moves
+onto brand X's branch. The split flows through everywhere: a brand-coloured
+fork in the Mermaid diagram, an indented branch in the walkthrough, and a real
+conditional `switch` in the structured exports. Each expansion is reported as a
+`BRAND_EXPANDED` info diagnostic. Disable with `--no-brand-expand` to keep the
+notes as plain annotations instead.
+
+The anchor is chosen by proximity (nearest copy node within `--brand-dist`,
+default 3 in), matching how these notes are placed by hand — so on a messy
+diagram the geometrically-nearest node may not be the topically-ideal one;
+the `BRAND_EXPANDED` note names the anchor so you can check.
+
 ## Issues it reports
 
 - `DANGLING_EDGE` (error) — endpoint attached to nothing within range
@@ -93,6 +122,7 @@ and notes/markers to the nearest node, each with the distance recorded.
 - `ORPHAN_COPY` — copy connected to nothing
 - `MALFORMED_TAG` — `{{event:...}}` text that doesn't parse (catches paste errors from other flows)
 - `DUPLICATE_EDGE` — two connectors between the same pair (often a stray stub)
+- `BRAND_EXPANDED` (info) — a brand-variation note was expanded into a brand split (names the anchor and brands)
 - `SELF_LOOP`, `FLOATING`, `GLUED_TO_CONNECTOR`
 
 ## Shape conventions recognised
@@ -108,7 +138,8 @@ Text-based, defined in `classify_text` — extend there for other house styles:
 | `$CONTEXT VARIABLE ...` | `switch` (context-variable router) |
 | `#single_token` | `intent` (entry trigger) |
 | `OPT FU` | `marker` |
-| `Brand differences ...`, `$var`, `camelCaseIdentifier` | `note` |
+| `Brand variations ...` / `Brand differences ...` | `brand_note` (expands into a brand split) |
+| `$var`, `camelCaseIdentifier` | `note` |
 | anything else | `message` (bot copy) |
 
 Messages drawn on a Decision master, or with ≥2 labelled out-edges, are
@@ -117,9 +148,11 @@ upgraded to `decision`.
 ## Tuning
 
 ```
---snap-dist 1.5    max inches to snap an unglued endpoint
---ambig-ratio 1.5  runner-up/winner ratio that flags an ambiguous snap
---assoc-dist 2.5   max inches to attach floating tags/notes
+--snap-dist 1.5     max inches to snap an unglued endpoint
+--ambig-ratio 1.5   runner-up/winner ratio that flags an ambiguous snap
+--assoc-dist 2.5    max inches to attach floating tags/notes
+--brand-dist 3.0    max inches from a brand-variation note to its anchor
+--no-brand-expand   keep brand-variation notes as annotations (don't expand)
 ```
 
 ## Limitations
